@@ -53,6 +53,14 @@ export default function TabsLayout() {
         }}
       />
       <Tabs.Screen
+        name="income"
+        options={{
+          title: 'Add income',
+          tabBarButtonTestID: 'tab-add-income',
+          tabBarIcon: ({ color }) => <Icon name="income" color={color} />,
+        }}
+      />
+      <Tabs.Screen
         name="spending"
         options={{
           title: 'My spending',

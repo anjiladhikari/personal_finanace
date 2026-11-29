@@ -231,7 +231,9 @@ describe('My spending', () => {
     const card = screen.getByTestId('breakdown-card');
     expect(within(card).getByTestId('chart-bar')).toBeOnTheScreen();
     expect(within(card).getByTestId('bar-chart')).toBeOnTheScreen();
-    expect(style('period-total').fontSize).toBe(40);
+    // The large figure is now Current balance; the period's expenses sit in a card.
+    expect(await screen.findByTestId('current-balance')).toHaveStyle({ fontSize: 40 });
+    expect(style('period-total').fontSize).toBe(20);
 
     await fireEvent.press(within(card).getByTestId('chart-pie'));
     expect(within(card).getByTestId('pie-chart')).toBeOnTheScreen();

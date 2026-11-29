@@ -38,6 +38,10 @@ describe('migrateDatabase', () => {
       'categories',
       'confirmed_expenses',
       'confirmed_expenses_scope_date',
+      'confirmed_income',
+      'confirmed_income_scope_date',
+      'pending_income',
+      'pending_income_sorts',
       'pending_submissions',
       'pending_submissions_payload_immutable',
       'pending_submissions_scope_date',
@@ -253,7 +257,12 @@ describe('upgrading an existing v1 database', () => {
       .prepare(`INSERT INTO categories (category_id, account_id, name, name_key, icon, colour, created_at) VALUES ('c1', 'acct-1', 'Kids', 'kids', 'tag', 'red', 'x')`)
       .run();
 
-    expect(await migrateDatabase(testDb.db)).toEqual({ fromVersion: 5, toVersion: LATEST_SCHEMA_VERSION, applied: 1 });
+    expect(
+      await migrateDatabase(
+        testDb.db,
+        MIGRATIONS.filter((m) => m.version <= 6),
+      ),
+    ).toEqual({ fromVersion: 5, toVersion: 6, applied: 1 });
 
     expect(testDb.raw.prepare('SELECT COUNT(*) AS n FROM confirmed_expenses').get()).toEqual({ n: 0 });
     expect((await getAppSettings(testDb.db)).lastSuccessfulSyncAt).toBeNull();

@@ -21,6 +21,7 @@ import {
   type PeriodKind,
 } from '@/domain/dates';
 import type { DataScope } from '@/domain/expense';
+import { incomeBySource } from '@/domain/incomeSummary';
 import { formatMoney } from '@/domain/money';
 import { spendingChart } from '@/domain/spendingChart';
 import { useSubmissionEngine } from '@/sync/SubmissionEngineContext';
@@ -30,13 +31,22 @@ import { Segmented, type SegmentOption } from '@/ui/Segmented';
 import { CategoryBars, CategoryPie } from '@/ui/SpendingCharts';
 import { formatSyncTime, groupThousands, periodLabel, refreshFailureMessage, sheetIssueMessage } from '@/ui/spendingFormat';
 import { radii, spacing, TOUCH_TARGET, typography, useTheme, useThemedStyles, type Theme } from '@/ui/theme';
-import { usePendingCount, useSpendingAnalysis, useSyncStatus } from '@/ui/useSpending';
+import { useCurrentBalance, useIncomeAnalysis, usePendingCount, useSpendingAnalysis, useSyncStatus } from '@/ui/useSpending';
 import { useSpendingLayout, type SpendingLayout } from '@/ui/useSpendingLayout';
 
 type ChartType = 'bar' | 'pie';
 
 const KINDS: readonly SegmentOption<PeriodKind>[] = [
   { value: 'day', label: 'Day' },
+  { value: 'month', label: 'Month' },
+  { value: 'year', label: 'Year' },
+  { value: 'all', label: 'All time' },
+];
+
+type IncomeKind = 'month' | 'year' | 'all';
+
+/** The income section has its own filter, without Day. */
+const INCOME_KINDS: readonly SegmentOption<IncomeKind>[] = [
   { value: 'month', label: 'Month' },
   { value: 'year', label: 'Year' },
   { value: 'all', label: 'All time' },
@@ -62,6 +72,12 @@ function anchorOf(period: Period): LocalDate {
 function toPickerDate(date: LocalDate): Date {
   const { year, month, day } = localDateParts(date);
   return new Date(year, month - 1, day);
+}
+
+/** "$1,600.00", "$0.00" or "−$300.00" (a negative balance keeps its sign). */
+function balanceText(amountMinor: number, currency: AppSettings['currency']): string {
+  const text = formatMoney(Math.abs(amountMinor), currency);
+  return amountMinor < 0 ? `−${text}` : text;
 }
 
 /** The neighbouring period, or null past the supported calendar range. */
@@ -101,7 +117,15 @@ function StepButton({ icon, label, target, onChange, testID }: {
  * One row: previous, the selected period (tap to pick a date), next.
  * All time has no neighbours, so only its name is shown.
  */
-function PeriodNavigator({ period, onChange }: { readonly period: Period; readonly onChange: (period: Period) => void }) {
+function PeriodNavigator({
+  period,
+  onChange,
+  testIDPrefix = 'period',
+}: {
+  readonly period: Period;
+  readonly onChange: (period: Period) => void;
+  readonly testIDPrefix?: string;
+}) {
   const [picking, setPicking] = useState(false);
   const styles = useThemedStyles(makeStyles);
   const { colors } = useTheme();
@@ -109,8 +133,8 @@ function PeriodNavigator({ period, onChange }: { readonly period: Period; readon
 
   if (period.kind === 'all') {
     return (
-      <View style={styles.navRow} testID="period-nav">
-        <Text style={styles.navLabelStatic} accessibilityRole="header" testID="period-label">
+      <View style={styles.navRow} testID={`${testIDPrefix}-nav`}>
+        <Text style={styles.navLabelStatic} accessibilityRole="header" testID={`${testIDPrefix}-label`}>
           {label}
         </Text>
       </View>
@@ -123,22 +147,22 @@ function PeriodNavigator({ period, onChange }: { readonly period: Period; readon
   };
 
   return (
-    <View style={styles.navRow} testID="period-nav">
-      <StepButton icon="chevron-left" label={`Previous ${kind}`} target={neighbour(period, -1)} onChange={onChange} testID="period-previous" />
+    <View style={styles.navRow} testID={`${testIDPrefix}-nav`}>
+      <StepButton icon="chevron-left" label={`Previous ${kind}`} target={neighbour(period, -1)} onChange={onChange} testID={`${testIDPrefix}-previous`} />
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`${label}. Choose ${kind}`}
         accessibilityHint={kind === 'day' ? 'Opens a calendar' : `Opens a calendar; the ${kind} of the date you pick is shown`}
         onPress={() => setPicking(true)}
         style={({ pressed }) => [styles.navLabelButton, pressed && styles.pressed]}
-        testID="period-choose"
+        testID={`${testIDPrefix}-choose`}
       >
-        <Text style={styles.navLabel} testID="period-label">
+        <Text style={styles.navLabel} testID={`${testIDPrefix}-label`}>
           {label}
         </Text>
         <Icon name="chevron-down" color={colors.textMuted} size={18} />
       </Pressable>
-      <StepButton icon="chevron-right" label={`Next ${kind}`} target={neighbour(period, 1)} onChange={onChange} testID="period-next" />
+      <StepButton icon="chevron-right" label={`Next ${kind}`} target={neighbour(period, 1)} onChange={onChange} testID={`${testIDPrefix}-next`} />
       {picking ? (
         <DateTimePicker
           value={toPickerDate(anchorOf(period))}
@@ -147,7 +171,7 @@ function PeriodNavigator({ period, onChange }: { readonly period: Period; readon
           maximumDate={toPickerDate(LAST_PICKABLE)}
           onValueChange={onPicked}
           onDismiss={() => setPicking(false)}
-          testID="period-date-picker"
+          testID={`${testIDPrefix}-date-picker`}
         />
       ) : null}
     </View>
@@ -170,15 +194,71 @@ function Notice({ text, testID, busy = false, icon }: { readonly text: string; r
  * analysis result, so the total, bars, slices and percentages always
  * describe the same query.
  */
-function Results({ scope, settings, period, chartType, onChartType, layout }: {
+/**
+ * Income by source for the income section's own period: one row per payer,
+ * grouped for display only.
+ */
+function IncomeBySource({ scope, currency, period, onPeriod }: {
+  readonly scope: DataScope;
+  readonly currency: AppSettings['currency'];
+  readonly period: Period;
+  readonly onPeriod: (period: Period) => void;
+}) {
+  const income = useIncomeAnalysis(scope, period);
+  const sources = useMemo(() => (income === null ? null : incomeBySource(income.items)), [income]);
+  const styles = useThemedStyles(makeStyles);
+  const { colors } = useTheme();
+  return (
+    <View style={styles.card} testID="income-card">
+      <Text style={styles.cardTitle} accessibilityRole="header">
+        Income by source
+      </Text>
+      <Segmented
+        options={INCOME_KINDS}
+        value={period.kind as IncomeKind}
+        onChange={(kind) => onPeriod(periodContaining(kind, anchorOf(period)))}
+        accessibilityLabel="Income period"
+        testIDPrefix="income-period"
+      />
+      <PeriodNavigator period={period} onChange={onPeriod} testIDPrefix="income-period" />
+      {sources === null ? (
+        <ActivityIndicator color={colors.accent} accessibilityLabel="Loading income" />
+      ) : sources.length === 0 ? (
+        <Text style={styles.cardNote} testID="income-empty">
+          No income in this period.
+        </Text>
+      ) : (
+        sources.map((source) => (
+          <View
+            key={source.key}
+            style={styles.incomeRow}
+            accessible
+            accessibilityLabel={`${source.payer}, ${formatMoney(source.totalMinor, currency)}`}
+            testID={`income-source-${source.key}`}
+          >
+            <Text style={[styles.incomePayer, styles.incomeText]}>{source.payer}</Text>
+            <Text style={styles.incomeAmount}>{formatMoney(source.totalMinor, currency)}</Text>
+          </View>
+        ))
+      )}
+    </View>
+  );
+}
+
+function Results({ scope, settings, period, incomePeriod, onIncomePeriod, chartType, onChartType, layout }: {
   readonly scope: DataScope;
   readonly settings: AppSettings;
   readonly period: Period;
+  readonly incomePeriod: Period;
+  readonly onIncomePeriod: (period: Period) => void;
   readonly chartType: ChartType;
   readonly onChartType: (type: ChartType) => void;
   readonly layout: SpendingLayout;
 }) {
   const state = useSpendingAnalysis(scope, period);
+  const income = useIncomeAnalysis(scope, period);
+  const balance = useCurrentBalance(scope);
+  const { colors } = useTheme();
   const engine = useSubmissionEngine();
   const status = useSyncStatus(engine);
   const styles = useThemedStyles(makeStyles);
@@ -210,11 +290,49 @@ function Results({ scope, settings, period, chartType, onChartType, layout }: {
 
   return (
     <View style={styles.results} testID="spending-results">
-      <View style={styles.hero} accessible accessibilityLabel={`Total spent, ${periodLabel(analysis.period)}: ${total}`} accessibilityLiveRegion="polite">
-        <Text style={styles.heroLabel}>Total spent</Text>
-        <Text style={styles.heroAmount} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.5} maxFontSizeMultiplier={1.5} testID="period-total">
-          {total}
-        </Text>
+      <View
+        style={styles.hero}
+        accessible
+        accessibilityLabel={
+          balance.status === 'ready'
+            ? `Current balance, based on recorded income and expenses: ${balanceText(balance.balance.balanceMinor, currency)}`
+            : 'Current balance, loading'
+        }
+        accessibilityLiveRegion="polite"
+      >
+        <Text style={styles.heroLabel}>Current balance</Text>
+        {balance.status === 'ready' ? (
+          <Text style={styles.heroAmount} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.5} maxFontSizeMultiplier={1.5} testID="current-balance">
+            {balanceText(balance.balance.balanceMinor, currency)}
+          </Text>
+        ) : balance.status === 'error' ? (
+          <Text style={styles.heroNote} testID="current-balance-error">
+            Couldn’t work out the balance on this phone.
+          </Text>
+        ) : (
+          // Never a zero that looks real while the records are still loading.
+          <ActivityIndicator color={colors.accent} style={styles.heroLoading} testID="current-balance-loading" />
+        )}
+        <Text style={styles.heroNote}>Based on recorded income and expenses.</Text>
+      </View>
+
+      <View style={styles.moneyRow} testID="period-summary">
+        <View
+          style={styles.moneyCell}
+          accessible
+          accessibilityLabel={income === null ? 'Income, loading' : `Income, ${periodLabel(analysis.period)}: ${formatMoney(income.totalMinor, currency)}`}
+        >
+          <Text style={styles.moneyLabel}>Income</Text>
+          <Text style={styles.moneyValue} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.6} testID="income-total">
+            {income === null ? '…' : formatMoney(income.totalMinor, currency)}
+          </Text>
+        </View>
+        <View style={styles.moneyCell} accessible accessibilityLabel={`Expenses, ${periodLabel(analysis.period)}: ${total}`}>
+          <Text style={styles.moneyLabel}>Expenses</Text>
+          <Text style={styles.moneyValue} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.6} testID="period-total">
+            {total}
+          </Text>
+        </View>
       </View>
 
       <View style={styles.card} testID="breakdown-card">
@@ -240,6 +358,8 @@ function Results({ scope, settings, period, chartType, onChartType, layout }: {
           </Text>
         )}
       </View>
+
+      <IncomeBySource scope={scope} currency={currency} period={incomePeriod} onPeriod={onIncomePeriod} />
 
       {analysis.excludedRowCount > 0 ? (
         <View style={styles.issues} testID="sheet-issues">
@@ -357,6 +477,8 @@ export default function MySpendingScreen() {
   const scope = useMemo(() => (settings === null ? null : dataScopeOf(settings)), [settings]);
   const [period, setPeriod] = useState<Period>(() => periodContaining('month', todayLocalDate()));
   const [chartType, setChartType] = useState<ChartType>('bar');
+  // The income section's own filter (Month / Year / All time), independent of the report period.
+  const [incomePeriod, setIncomePeriod] = useState<Period>(() => periodContaining('month', todayLocalDate()));
   const layout = useSpendingLayout();
   const styles = useThemedStyles(makeStyles);
   const firstLoadChecked = useRef(false);
@@ -387,7 +509,16 @@ export default function MySpendingScreen() {
             testIDPrefix="period"
           />
           <PeriodNavigator period={period} onChange={setPeriod} />
-          <Results scope={scope} settings={settings} period={period} chartType={chartType} onChartType={setChartType} layout={layout} />
+          <Results
+            scope={scope}
+            settings={settings}
+            period={period}
+            incomePeriod={incomePeriod}
+            onIncomePeriod={setIncomePeriod}
+            chartType={chartType}
+            onChartType={setChartType}
+            layout={layout}
+          />
           <SyncStatusCard settings={settings} scope={scope} />
         </>
       )}
@@ -419,6 +550,8 @@ function makeStyles({ colors }: Theme) {
     hero: { alignItems: 'center', gap: spacing.xs, paddingVertical: spacing.sm },
     heroLabel: { ...typography.label, color: colors.textMuted },
     heroAmount: { ...typography.display, color: colors.text, fontVariant: ['tabular-nums'] },
+    heroNote: { ...typography.caption, color: colors.textMuted, textAlign: 'center' },
+    heroLoading: { minHeight: typography.display.lineHeight },
     card: {
       backgroundColor: colors.surface,
       borderRadius: radii.lg,
@@ -432,6 +565,23 @@ function makeStyles({ colors }: Theme) {
     cardTitle: { ...typography.bodyStrong, color: colors.text },
     chartToggle: { minWidth: 168 },
     cardNote: { ...typography.caption, color: colors.textMuted },
+    moneyRow: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.md },
+    moneyCell: {
+      flexGrow: 1,
+      flexBasis: 140,
+      backgroundColor: colors.surface,
+      borderRadius: radii.lg,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: colors.border,
+      padding: spacing.lg,
+      gap: spacing.xs,
+    },
+    moneyLabel: { ...typography.label, color: colors.textMuted },
+    moneyValue: { ...typography.title, color: colors.text, fontVariant: ['tabular-nums'] },
+    incomeRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', columnGap: spacing.md, rowGap: spacing.xs },
+    incomeText: { flexGrow: 1, flexShrink: 1, gap: 2 },
+    incomePayer: { ...typography.body, color: colors.text },
+    incomeAmount: { ...typography.bodyStrong, color: colors.text, fontVariant: ['tabular-nums'] },
     notice: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, paddingVertical: spacing.md },
     noticeText: { ...typography.body, fontSize: 15, color: colors.textMuted, flexShrink: 1 },
     issues: { backgroundColor: colors.warningSoft, borderRadius: radii.md, padding: spacing.lg, gap: spacing.xs },

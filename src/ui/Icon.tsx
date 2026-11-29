@@ -27,7 +27,8 @@ export type IconName =
   | 'search'
   | 'close'
   | 'plus'
-  | 'grid';
+  | 'grid'
+  | 'income';
 
 
 function shapes(name: IconName, color: ColorValue) {
@@ -162,6 +163,8 @@ function shapes(name: IconName, color: ColorValue) {
       return [<Path key="a" d="M6 6l12 12M18 6L6 18" />];
     case 'plus':
       return [<Path key="a" d="M12 5v14M5 12h14" />];
+    case 'income':
+      return [<Circle key="a" cx={12} cy={12} r={9} />, <Path key="b" d="M12 7v10M8 13l4 4 4-4" />];
     case 'grid':
       return [
         <Rect key="a" x={4} y={4} width={6} height={6} rx={1.5} />,

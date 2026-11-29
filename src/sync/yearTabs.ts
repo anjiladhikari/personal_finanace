@@ -3,9 +3,13 @@ import {
   EXPENSE_COLUMNS,
   EXPENSE_SORT_COLUMNS,
   HEADER_RANGE_COLUMNS,
+  INCOME_COLUMNS,
   inspectExpensesTab,
+  inspectTabHeader,
+  isIncomeTabTitle,
   isYearTabTitle,
   PROBE_RANGE_COLUMNS,
+  type TabInspection,
 } from '@/domain/sheetContract';
 import { GoogleApiError } from '@/google/http';
 import type { GoogleSession } from '@/google/session';
@@ -27,12 +31,29 @@ export class YearTabChangedError extends Error {
   }
 }
 
-async function inspect(session: GoogleSession, spreadsheetId: string, title: string) {
-  return inspectExpensesTab(await getValues(session, spreadsheetId, a1Range(title, PROBE_RANGE_COLUMNS)));
+/** A kind of yearly tab: which titles it uses and which header row it has. */
+export interface YearTabKind {
+  readonly isTitle: (title: string) => boolean;
+  readonly columns: readonly string[];
+  readonly inspect: (probe: readonly (readonly unknown[])[]) => TabInspection;
 }
 
-async function writeHeader(session: GoogleSession, spreadsheetId: string, title: string): Promise<void> {
-  await updateValues(session, spreadsheetId, a1Range(title, HEADER_RANGE_COLUMNS), [[...EXPENSE_COLUMNS]]);
+/** Expense tabs: "2026", "2025", … */
+export const EXPENSE_TABS: YearTabKind = { isTitle: isYearTabTitle, columns: EXPENSE_COLUMNS, inspect: inspectExpensesTab };
+
+/** Income tabs: "Income 2026", "Income 2025", … */
+export const INCOME_TABS: YearTabKind = {
+  isTitle: isIncomeTabTitle,
+  columns: INCOME_COLUMNS,
+  inspect: (probe) => inspectTabHeader(INCOME_COLUMNS, probe),
+};
+
+async function inspect(session: GoogleSession, spreadsheetId: string, title: string, kind: YearTabKind) {
+  return kind.inspect(await getValues(session, spreadsheetId, a1Range(title, PROBE_RANGE_COLUMNS)));
+}
+
+async function writeHeader(session: GoogleSession, spreadsheetId: string, title: string, kind: YearTabKind): Promise<void> {
+  await updateValues(session, spreadsheetId, a1Range(title, HEADER_RANGE_COLUMNS), [[...kind.columns]]);
 }
 
 const toYearTab = (tab: TabWithSize): YearTab => ({ sheetId: tab.sheetId, title: tab.title, rowCount: tab.rowCount });
@@ -44,13 +65,18 @@ const toYearTab = (tab: TabWithSize): YearTab => ({ sheetId: tab.sheetId, title:
  * If another write created it in the meantime, that tab is used rather than
  * a second one. A tab with any other header is refused (YearTabChangedError).
  */
-export async function ensureYearTab(session: GoogleSession, spreadsheetId: string, title: string): Promise<YearTab> {
-  if (!isYearTabTitle(title)) throw new Error('Not a year');
+export async function ensureYearTab(
+  session: GoogleSession,
+  spreadsheetId: string,
+  title: string,
+  kind: YearTabKind = EXPENSE_TABS,
+): Promise<YearTab> {
+  if (!kind.isTitle(title)) throw new Error('Not a yearly tab title');
   const existing = (await getTabs(session, spreadsheetId)).find((t) => t.title === title);
   if (existing !== undefined) {
-    const state = await inspect(session, spreadsheetId, title);
+    const state = await inspect(session, spreadsheetId, title, kind);
     if (state.kind === 'invalid') throw new YearTabChangedError(title);
-    if (state.kind === 'empty') await writeHeader(session, spreadsheetId, title);
+    if (state.kind === 'empty') await writeHeader(session, spreadsheetId, title, kind);
     return toYearTab(existing);
   }
 
@@ -66,10 +92,10 @@ export async function ensureYearTab(session: GoogleSession, spreadsheetId: strin
     if (!(error instanceof GoogleApiError && error.kind === 'bad_request')) throw error;
     const raced = (await getTabs(session, spreadsheetId)).find((t) => t.title === title);
     if (raced === undefined) throw error;
-    return ensureYearTab(session, spreadsheetId, title);
+    return ensureYearTab(session, spreadsheetId, title, kind);
   }
   if (sheetId === undefined) throw new Error('Sheets did not return the new tab');
-  await writeHeader(session, spreadsheetId, title);
+  await writeHeader(session, spreadsheetId, title, kind);
   return { sheetId, title, rowCount: null };
 }
 
@@ -80,12 +106,16 @@ export async function ensureYearTab(session: GoogleSession, spreadsheetId: strin
  * stops the read (YearTabChangedError) rather than being skipped, so a
  * refresh never silently drops that year's expenses from the totals.
  */
-export async function listYearTabs(session: GoogleSession, spreadsheetId: string): Promise<YearTab[]> {
+export async function listYearTabs(
+  session: GoogleSession,
+  spreadsheetId: string,
+  kind: YearTabKind = EXPENSE_TABS,
+): Promise<YearTab[]> {
   const candidates = (await getTabs(session, spreadsheetId))
-    .filter((t) => isYearTabTitle(t.title))
+    .filter((t) => kind.isTitle(t.title))
     .sort((a, b) => (a.title < b.title ? -1 : 1));
   for (const tab of candidates) {
-    if ((await inspect(session, spreadsheetId, tab.title)).kind === 'invalid') throw new YearTabChangedError(tab.title);
+    if ((await inspect(session, spreadsheetId, tab.title, kind)).kind === 'invalid') throw new YearTabChangedError(tab.title);
   }
   return candidates.map(toYearTab);
 }
@@ -98,10 +128,15 @@ export type SortOutcome = 'sorted' | 'missing' | 'changed';
  * expense — its Expense ID included — stays on one row. Dates are written as
  * YYYY-MM-DD text, so text order is date order.
  */
-export async function sortYearTab(session: GoogleSession, spreadsheetId: string, title: string): Promise<SortOutcome> {
+export async function sortYearTab(
+  session: GoogleSession,
+  spreadsheetId: string,
+  title: string,
+  kind: YearTabKind = EXPENSE_TABS,
+): Promise<SortOutcome> {
   const tab = (await getTabs(session, spreadsheetId)).find((t) => t.title === title);
   if (tab === undefined) return 'missing';
-  if ((await inspect(session, spreadsheetId, title)).kind === 'invalid') return 'changed';
+  if ((await inspect(session, spreadsheetId, title, kind)).kind === 'invalid') return 'changed';
   await batchUpdate(session, spreadsheetId, [
     {
       sortRange: {
