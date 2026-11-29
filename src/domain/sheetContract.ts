@@ -120,6 +120,31 @@ export function isYearTabTitle(title: string): boolean {
 export const EXPENSE_SORT_COLUMNS = { startColumnIndex: 0, endColumnIndex: EXPENSE_COLUMNS.length } as const;
 
 // ---------------------------------------------------------------------------
+// Yearly income tabs ("Income 2026"), separate from the expense tabs, with
+// their own header. Income goes into the tab of the year it was received.
+
+export const INCOME_COLUMNS = ['Date', 'Who paid', 'What', 'Amount', 'Income ID'] as const;
+const INCOME_TITLE = /^Income \d{4}$/;
+
+export function incomeTabTitle(receivedDate: string): string {
+  return `Income ${receivedDate.slice(0, 4)}`;
+}
+
+export function isIncomeTabTitle(title: string): boolean {
+  return INCOME_TITLE.test(title);
+}
+
+/** Same rules as the expense tabs, for any header. */
+export function inspectTabHeader(columns: readonly string[], probe: readonly (readonly unknown[])[]): TabInspection {
+  const [header, firstRow] = probe;
+  if (isBlankRow(header)) {
+    return isBlankRow(firstRow) ? { kind: 'empty' } : { kind: 'invalid', problem: 'data_without_header' };
+  }
+  const matches = columns.every((column, i) => String(header?.[i] ?? '').trim() === column);
+  return matches ? { kind: 'ready' } : { kind: 'invalid', problem: 'header_mismatch' };
+}
+
+// ---------------------------------------------------------------------------
 // Categories tab: a backup of the user's own category definitions, so they
 // come back after a reinstall. Found by the sheetId in a Drive app property.
 

@@ -15,6 +15,7 @@ import {
   type SubmissionError,
 } from '@/db/pendingSubmissions';
 import type { SqlDatabase } from '@/db/sql';
+import { insertPendingIncome, listPendingIncome } from '@/db/income';
 import { clearTabSort, listPendingTabSorts, markTabSortNeeded } from '@/db/tabSorts';
 import {
   categoryKey,
@@ -27,6 +28,7 @@ import {
   type CategoryRegistry,
 } from '@/domain/categories';
 import type { DataScope, ExpensePayload, SubmissionErrorCode, SubmissionState } from '@/domain/expense';
+import type { IncomePayload } from '@/domain/income';
 import { a1Range, HEADER_RANGE_COLUMNS, yearTabTitle } from '@/domain/sheetContract';
 import { parseSheetRow, toSheetRow } from '@/domain/sheetRow';
 import {
@@ -42,9 +44,17 @@ import { ReconnectRequiredError } from '@/google/session';
 import { appendRow, getTabs, getValues } from '@/google/sheets';
 
 import { syncCategories } from './categorySync';
+import { refreshIncome, syncIncome } from './incomeSync';
 import { runRefresh, type RefreshFailureCode, type RefreshOutcome, type RefreshProgress } from './refresh';
 import { accessFailure, err, openSheetAccess, type SheetAccess } from './sheetAccess';
 import { ensureYearTab, sortYearTab, type YearTab } from './yearTabs';
+
+export type IncomeSaveOutcome =
+  /** In Google Sheets. */
+  | { readonly kind: 'sent'; readonly incomeId: string }
+  /** Saved on this phone; sent automatically when possible. */
+  | { readonly kind: 'saved_on_phone'; readonly incomeId: string }
+  | { readonly kind: 'not_saved'; readonly reason: 'storage_failed' | 'not_set_up' };
 
 export type CreateCategoryOutcome =
   | { readonly kind: 'created'; readonly category: CategoryDefinition }
@@ -185,7 +195,11 @@ export class SubmissionEngine {
       try {
         const outcome = await runRefresh(this.deps, (progress) => this.setSyncStatus({ kind: 'refreshing', progress }));
         // A full refresh also restores category definitions (and backs up local ones).
-        if (outcome.kind === 'refreshed') await this.syncCategoryDefinitions(true);
+        if (outcome.kind === 'refreshed') {
+          await this.syncCategoryDefinitions(true);
+          // Income has its own tabs; a failure there leaves the income copy as it was.
+          await refreshIncome(this.deps).catch(() => false);
+        }
         return outcome;
       } catch {
         return { kind: 'failed', code: 'server_error' };
@@ -231,6 +245,33 @@ export class SubmissionEngine {
 
     await this.serialize(() => this.run('save', submissionId));
     return this.outcomeOf(submissionId);
+  }
+
+  /**
+   * Saves income on this phone first, then sends it in the same queue as
+   * expenses. Each call is one income record with its own ID.
+   */
+  async submitIncome(payload: IncomePayload): Promise<IncomeSaveOutcome> {
+    let scope: DataScope | null;
+    try {
+      const settings = await getAppSettings(this.deps.db);
+      scope = isSetupComplete(settings) ? dataScopeOf(settings) : null;
+    } catch {
+      return { kind: 'not_saved', reason: 'storage_failed' };
+    }
+    if (scope === null) return { kind: 'not_saved', reason: 'not_set_up' };
+
+    const incomeId = this.deps.newId();
+    try {
+      await insertPendingIncome(this.deps.db, scope, { ...payload, incomeId, createdAt: iso(this.deps.now()) });
+    } catch {
+      return { kind: 'not_saved', reason: 'storage_failed' };
+    }
+    notifySubmissionsChanged();
+
+    await this.serialize(() => this.run('save'));
+    const waiting = (await listPendingIncome(this.deps.db, scope)).some((item) => item.incomeId === incomeId);
+    return waiting ? { kind: 'saved_on_phone', incomeId } : { kind: 'sent', incomeId };
   }
 
   /** "Retry now": actionable failures become pending and everything is tried immediately. */
@@ -331,6 +372,11 @@ export class SubmissionEngine {
       // Category definitions travel separately from expense rows; a failure
       // here never affects saving, and is retried on the next run.
       await this.syncCategoryDefinitions(false);
+      // Income goes to its own yearly tabs, after expenses; retried like them.
+      if (await syncIncome(this.deps).catch(() => true)) {
+        const retry = this.deps.now() + (BACKOFF_DELAYS_MS[1] ?? 30_000);
+        nextRunAt = nextRunAt === null ? retry : Math.min(nextRunAt, retry);
+      }
     } catch {
       // Unexpected local failure (e.g. storage). Nothing is lost: rows stay as persisted.
       nextRunAt = this.deps.now() + (BACKOFF_DELAYS_MS[1] ?? 30_000);

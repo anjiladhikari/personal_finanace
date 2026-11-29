@@ -217,6 +217,47 @@ export const MIGRATIONS: readonly Migration[] = [
       `UPDATE app_settings SET last_successful_sync_at = NULL WHERE id = 1`,
     ],
   },
+  {
+    version: 7,
+    name: 'income',
+    statements: [
+      // Income confirmed in the yearly income tabs ("Income 2026"): a local copy.
+      `CREATE TABLE IF NOT EXISTS confirmed_income (
+        income_id TEXT PRIMARY KEY NOT NULL CHECK (length(income_id) > 0),
+        account_id TEXT NOT NULL CHECK (length(account_id) > 0),
+        spreadsheet_id TEXT NOT NULL CHECK (length(spreadsheet_id) > 0),
+        received_date TEXT NOT NULL ${LOCAL_DATE_CHECK('received_date')},
+        payer TEXT NOT NULL CHECK (length(payer) > 0),
+        description TEXT NOT NULL,
+        amount_minor INTEGER NOT NULL CHECK (amount_minor > 0)
+      ) STRICT`,
+      `CREATE INDEX IF NOT EXISTS confirmed_income_scope_date
+       ON confirmed_income (account_id, spreadsheet_id, received_date)`,
+      // Income saved on this phone and not yet confirmed in Google Sheets.
+      // Like expenses: 'uncertain' means a send may have reached Google and
+      // must be looked up by Income ID before it is ever sent again.
+      `CREATE TABLE IF NOT EXISTS pending_income (
+        income_id TEXT PRIMARY KEY NOT NULL CHECK (length(income_id) > 0),
+        account_id TEXT NOT NULL CHECK (length(account_id) > 0),
+        spreadsheet_id TEXT NOT NULL CHECK (length(spreadsheet_id) > 0),
+        received_date TEXT NOT NULL ${LOCAL_DATE_CHECK('received_date')},
+        payer TEXT NOT NULL CHECK (length(payer) > 0),
+        description TEXT NOT NULL CHECK (length(description) > 0),
+        amount_minor INTEGER NOT NULL CHECK (amount_minor > 0),
+        state TEXT NOT NULL CHECK (state IN ('pending', 'sending', 'uncertain')),
+        attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+        last_attempt_at TEXT,
+        last_error_code TEXT,
+        created_at TEXT NOT NULL CHECK (length(created_at) > 0)
+      ) STRICT`,
+      // Income tabs waiting to be sorted after an append (retried until done).
+      `CREATE TABLE IF NOT EXISTS pending_income_sorts (
+        spreadsheet_id TEXT NOT NULL CHECK (length(spreadsheet_id) > 0),
+        tab_title TEXT NOT NULL CHECK (length(tab_title) > 0),
+        PRIMARY KEY (spreadsheet_id, tab_title)
+      ) STRICT`,
+    ],
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;
